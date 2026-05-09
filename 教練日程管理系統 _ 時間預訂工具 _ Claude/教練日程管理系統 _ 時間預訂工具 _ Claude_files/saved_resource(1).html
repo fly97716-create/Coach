@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="zh-TW"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>教練時間管理系統</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;700&family=DM+Mono:wght@400;500&display=swap');
+
+  :root {
+    --bg: #0f1117;
+    --surface: #1a1d27;
+    --surface2: #22263a;
+    --border: #2e3350;
+    --accent: #4f9eff;
+    --green: #3ecf8e;
+    --red: #ff5a5a;
+    --yellow: #f5c542;
+    --text: #e8eaf0;
+    --text2: #8890a8;
+    --text3: #555e7a;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Noto Sans TC', sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
+
+  .nav {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 28px; border-bottom: 1px solid var(--border);
+    background: var(--surface); position: sticky; top: 0; z-index: 100;
+  }
+  .nav-logo { font-family: 'DM Mono', monospace; font-size: 13px; color: var(--accent); letter-spacing: 2px; }
+  .nav-tabs { display: flex; gap: 4px; }
+  .nav-tab {
+    padding: 7px 18px; border-radius: 8px; border: none;
+    background: transparent; color: var(--text2);
+    font-family: 'Noto Sans TC', sans-serif; font-size: 14px; cursor: pointer; transition: all .2s;
+  }
+  .nav-tab.active { background: var(--accent); color: #fff; font-weight: 500; }
+  .nav-tab:not(.active):hover { background: var(--surface2); color: var(--text); }
+
+  .page { display: none; padding: 28px; max-width: 1100px; margin: 0 auto; }
+  .page.active { display: block; }
+  .section-title { font-size: 11px; letter-spacing: 3px; text-transform: uppercase; color: var(--text3); margin-bottom: 14px; font-family: 'DM Mono', monospace; }
+
+  .coach-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 28px; }
+  .coach-btn {
+    padding: 8px 16px; border-radius: 20px; border: 1.5px solid var(--border);
+    background: var(--surface); color: var(--text2);
+    font-family: 'Noto Sans TC', sans-serif; font-size: 14px; cursor: pointer; transition: all .18s;
+  }
+  .coach-btn:hover { border-color: var(--accent); color: var(--text); }
+  .coach-btn.selected { border-color: var(--accent); background: rgba(79,158,255,.12); color: var(--accent); font-weight: 500; }
+
+  .schedule-wrap { background: var(--surface); border-radius: 14px; border: 1px solid var(--border); overflow: hidden; margin-bottom: 20px; }
+  .schedule-header { display: grid; grid-template-columns: 70px repeat(7, 1fr); background: var(--surface2); border-bottom: 1px solid var(--border); }
+  .schedule-header div { padding: 12px 6px; text-align: center; font-size: 12px; font-weight: 500; color: var(--text2); }
+  .schedule-row { display: grid; grid-template-columns: 70px repeat(7, 1fr); border-bottom: 1px solid rgba(46,51,80,.4); }
+  .schedule-row:last-child { border-bottom: none; }
+  .schedule-row.hour-start { border-top: 1px solid var(--border); }
+  .time-label { padding: 0 10px; display: flex; align-items: center; font-family: 'DM Mono', monospace; font-size: 11px; color: var(--text3); border-right: 1px solid var(--border); min-height: 32px; }
+  .slot { border-right: 1px solid rgba(46,51,80,.4); min-height: 32px; cursor: pointer; transition: background .1s; position: relative; user-select: none; }
+  .slot:last-child { border-right: none; }
+  .slot:hover { background: rgba(79,158,255,.08); }
+  .slot.on { background: rgba(62,207,142,.15); }
+  .slot.on::after { content: ''; display: block; position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+
+  .hint-box { background: rgba(245,197,66,.07); border: 1px solid rgba(245,197,66,.25); border-radius: 10px; padding: 12px 16px; margin-bottom: 20px; font-size: 13px; color: var(--yellow); line-height: 1.6; }
+
+  .btn { padding: 10px 22px; border-radius: 10px; border: none; font-family: 'Noto Sans TC', sans-serif; font-size: 14px; font-weight: 500; cursor: pointer; transition: all .18s; }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { background: #3a8ef0; }
+  .btn-success { background: var(--green); color: #0f1117; }
+  .btn-success:hover { background: #2fb87a; }
+  .btn-ghost { background: var(--surface2); color: var(--text2); border: 1px solid var(--border); }
+  .btn-ghost:hover { color: var(--text); }
+  .action-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+
+  .coach-overview { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px,1fr)); gap: 14px; margin-bottom: 28px; }
+  .coach-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .coach-card-name { font-weight: 700; font-size: 15px; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+  .dot.empty { background: var(--text3); }
+  .tag-count { margin-left: auto; font-size: 12px; color: var(--text3); font-family: 'DM Mono',monospace; }
+  .slot-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .slot-tag { font-family: 'DM Mono', monospace; font-size: 11px; padding: 3px 8px; border-radius: 5px; background: rgba(62,207,142,.12); color: var(--green); border: 1px solid rgba(62,207,142,.2); }
+  .no-slots { font-size: 12px; color: var(--text3); }
+
+  .copy-box { background: var(--surface2); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  .copy-box pre { font-family: 'DM Mono', monospace; font-size: 12px; color: var(--text2); white-space: pre-wrap; line-height: 1.8; }
+
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px,1fr)); gap: 10px; margin-bottom: 24px; }
+  .settings-item { display: flex; flex-direction: column; gap: 6px; }
+  .settings-item label { font-size: 12px; color: var(--text3); }
+  .settings-item input { background: var(--surface2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; color: var(--text); font-family: 'Noto Sans TC', sans-serif; font-size: 14px; outline: none; transition: border .18s; }
+  .settings-item input:focus { border-color: var(--accent); }
+
+  .loading { text-align: center; padding: 40px; color: var(--text3); font-size: 14px; }
+  .sync-status { font-size: 11px; font-family: 'DM Mono', monospace; color: var(--text3); margin-left: auto; }
+  .sync-status.syncing { color: var(--yellow); }
+  .sync-status.synced { color: var(--green); }
+
+  #toast { position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%) translateY(80px); background: var(--green); color: #0f1117; padding: 10px 22px; border-radius: 20px; font-size: 13px; font-weight: 600; transition: transform .3s cubic-bezier(.34,1.56,.64,1); z-index: 999; }
+  #toast.show { transform: translateX(-50%) translateY(0); }
+  #toast.error { background: var(--red); color: #fff; }
+</style>
+</head>
+<body id="artifacts-component-root-html">
+
+<nav class="nav">
+  <div class="nav-logo">🎾 SCHEDULE</div>
+  <div class="nav-tabs">
+    <button class="nav-tab active" onclick="switchTab(&#39;coach&#39;)">教練填寫</button>
+    <button class="nav-tab" onclick="switchTab(&#39;admin&#39;)">行政總覽</button>
+    <button class="nav-tab" onclick="switchTab(&#39;settings&#39;)">設定名單</button>
+  </div>
+</nav>
+
+<!-- COACH -->
+<div class="page active" id="page-coach">
+  <p class="section-title">選擇教練</p>
+  <div class="coach-grid" id="coachGrid"></div>
+  <div id="scheduleSection" style="display:none">
+    <div class="hint-box">💡 點選開始時間自動選取 1 小時（2格）。已選取的格子再點一次可延長 +30 分鐘。點已選的區塊開頭可取消整段。</div>
+    <p class="section-title" id="scheduleTitle"></p>
+    <div class="schedule-wrap">
+      <div class="schedule-header">
+        <div style="font-family:&#39;DM Mono&#39;,monospace;font-size:11px;color:var(--text3)">時間</div>
+        <div>週一</div><div>週二</div><div>週三</div><div>週四</div><div>週五</div><div>週六</div><div>週日</div>
+      </div>
+      <div id="scheduleBody"></div>
+    </div>
+    <div class="action-row">
+      <button class="btn btn-success" onclick="saveSchedule()">✓ 儲存</button>
+      <button class="btn btn-ghost" onclick="clearAll()">清除全部</button>
+      <span id="selectedCount" style="font-size:13px;color:var(--text3);font-family:&#39;DM Mono&#39;,monospace;"></span>
+      <span class="sync-status" id="syncStatus"></span>
+    </div>
+  </div>
+</div>
+
+<!-- ADMIN -->
+<div class="page" id="page-admin">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;flex-wrap:wrap;gap:10px;">
+    <p class="section-title" style="margin:0">所有教練可用時間</p>
+    <div style="display:flex;gap:8px;">
+      <button class="btn btn-ghost" onclick="loadAllCoaches()">🔄 重新整理</button>
+      <button class="btn btn-primary" onclick="generateCopy()">📋 產生 Line 格式</button>
+    </div>
+  </div>
+  <div class="coach-overview" id="coachOverview"><div class="loading">點「重新整理」載入資料</div></div>
+  <div id="copySection" style="display:none">
+    <p class="section-title">複製給學生</p>
+    <div class="copy-box"><pre id="copyText"></pre></div>
+    <button class="btn btn-success" onclick="copyToClipboard()">複製到剪貼板</button>
+  </div>
+</div>
+
+<!-- SETTINGS -->
+<div class="page" id="page-settings">
+  <p class="section-title">教練名單（可直接修改）</p>
+  <div class="settings-grid" id="settingsGrid"></div>
+  <div class="action-row">
+    <button class="btn btn-success" onclick="saveCoachNames()">✓ 儲存名單</button>
+    <button class="btn btn-ghost" onclick="resetCoachNames()">還原預設</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getFirestore, doc, setDoc, getDoc } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+const app = initializeApp({
+  apiKey: "AIzaSyA5LZVYfCY67Qjvb5K-sQPeGI0sJNVhjz4",
+  authDomain: "coach-schedule-3c1d3.firebaseapp.com",
+  projectId: "coach-schedule-3c1d3",
+  storageBucket: "coach-schedule-3c1d3.firebasestorage.app",
+  messagingSenderId: "1090548677998",
+  appId: "1:1090548677998:web:a3cf3347acecb54d70957f"
+});
+const db = getFirestore(app);
+
+const DEFAULT_COACHES = ['教練 A','教練 B','教練 C','教練 D','教練 E','教練 F','教練 G','教練 H','教練 I','教練 J','教練 K','教練 L','教練 M','教練 N','教練 O'];
+const DAYS_FULL = ['週一','週二','週三','週四','週五','週六','週日'];
+const SLOTS = [];
+for (let h = 6; h < 22; h++) { SLOTS.push(`${String(h).padStart(2,'0')}:00`); SLOTS.push(`${String(h).padStart(2,'0')}:30`); }
+
+let coaches = JSON.parse(localStorage.getItem('coachNames')) || [...DEFAULT_COACHES];
+let selectedCoach = null;
+let currentGrid = {};
+
+// ── UTILS ──
+function showToast(msg, isError=false) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.className = isError ? 'error show' : 'show';
+  setTimeout(() => t.classList.remove('show'), 2200);
+}
+function setSyncStatus(cls, msg) {
+  const el = document.getElementById('syncStatus');
+  if (el) { el.className = 'sync-status '+cls; el.textContent = msg; }
+}
+function coachId(name) { return 'coach_' + name.replace(/\s+/g,'_'); }
+
+async function fbLoad(name) {
+  try {
+    const snap = await getDoc(doc(db,'schedules',coachId(name)));
+    return snap.exists() ? (snap.data().grid||{}) : {};
+  } catch { return {}; }
+}
+async function fbSave(name, grid) {
+  await setDoc(doc(db,'schedules',coachId(name)), { grid, name, updatedAt: new Date().toISOString() });
+}
+
+// ── SETTINGS ──
+function buildSettingsGrid() {
+  document.getElementById('settingsGrid').innerHTML = coaches.map((c,i) =>
+    `<div class="settings-item"><label>教練 ${i+1}</label><input id="cn_${i}" value="${c}"></div>`
+  ).join('');
+}
+window.saveCoachNames = () => {
+  coaches = coaches.map((_,i) => document.getElementById('cn_'+i).value.trim() || `教練 ${i+1}`);
+  localStorage.setItem('coachNames', JSON.stringify(coaches));
+  buildCoachGrid(); showToast('名單已儲存 ✓');
+};
+window.resetCoachNames = () => {
+  coaches = [...DEFAULT_COACHES]; localStorage.removeItem('coachNames');
+  buildSettingsGrid(); buildCoachGrid(); showToast('已還原預設');
+};
+
+// ── COACH GRID ──
+function buildCoachGrid() {
+  document.getElementById('coachGrid').innerHTML = coaches.map((c,i) =>
+    `<button class="coach-btn" onclick="selectCoach(${i})">${c}</button>`
+  ).join('');
+}
+window.selectCoach = async function(idx) {
+  selectedCoach = idx;
+  document.querySelectorAll('.coach-btn').forEach((b,i) => b.classList.toggle('selected',i===idx));
+  document.getElementById('scheduleSection').style.display = 'block';
+  document.getElementById('scheduleTitle').textContent = `${coaches[idx]} — 勾選可上課時間`;
+  setSyncStatus('syncing','載入中...');
+  currentGrid = await fbLoad(coaches[idx]);
+  buildScheduleGrid(); updateCount();
+  setSyncStatus('synced','已同步 ✓');
+};
+
+// ── SCHEDULE ──
+function buildScheduleGrid() {
+  document.getElementById('scheduleBody').innerHTML = SLOTS.map((t,si) => {
+    const isHour = t.endsWith(':00');
+    const cells = [0,1,2,3,4,5,6].map(di => {
+      const on = currentGrid[`${di}-${si}`] ? 'on' : '';
+      return `<div class="slot ${on}" data-di="${di}" data-si="${si}" onclick="handleClick(${di},${si})"></div>`;
+    }).join('');
+    return `<div class="schedule-row${isHour?' hour-start':''}"><div class="time-label">${isHour?t:''}</div>${cells}</div>`;
+  }).join('');
+}
+
+window.handleClick = function(di, si) {
+  const key = `${di}-${si}`;
+  if (currentGrid[key]) {
+    // Remove this slot
+    delete currentGrid[key];
+    // Clean up: if removing creates an isolated single slot, remove it too
+    for (let s = 0; s < SLOTS.length; s++) {
+      const k = `${di}-${s}`;
+      if (!currentGrid[k]) continue;
+      const hasPrev = !!currentGrid[`${di}-${s-1}`];
+      const hasNext = !!currentGrid[`${di}-${s+1}`];
+      if (!hasPrev && !hasNext) delete currentGrid[k];
+    }
+  } else {
+    // Check if adjacent to existing block
+    const adjPrev = !!currentGrid[`${di}-${si-1}`];
+    const adjNext = !!currentGrid[`${di}-${si+1}`];
+    if (adjPrev || adjNext) {
+      // Extend block
+      currentGrid[key] = true;
+    } else {
+      // New block — need at least 2 slots (1 hour)
+      if (si + 1 >= SLOTS.length) { showToast('⚠️ 最少需要 1 小時', true); return; }
+      currentGrid[key] = true;
+      currentGrid[`${di}-${si+1}`] = true;
+    }
+  }
+  refreshDay(di); updateCount();
+};
+
+function refreshDay(di) {
+  for (let si = 0; si < SLOTS.length; si++) {
+    const el = document.querySelector(`[data-di="${di}"][data-si="${si}"]`);
+    if (el) el.classList.toggle('on', !!currentGrid[`${di}-${si}`]);
+  }
+}
+
+function updateCount() {
+  const n = Object.keys(currentGrid).length;
+  document.getElementById('selectedCount').textContent = n > 0 ? `已選 ${n} 格（${(n*.5).toFixed(1).replace('.0','')} 小時）` : '';
+}
+
+window.clearAll = () => { currentGrid = {}; document.querySelectorAll('.slot').forEach(s=>s.classList.remove('on')); updateCount(); };
+
+window.saveSchedule = async () => {
+  if (selectedCoach===null) return;
+  setSyncStatus('syncing','儲存中...');
+  try { await fbSave(coaches[selectedCoach], currentGrid); setSyncStatus('synced','已儲存 ✓'); showToast('儲存成功 ✓'); }
+  catch { setSyncStatus('',''); showToast('儲存失敗', true); }
+};
+
+// ── ADMIN ──
+function slotsToRanges(grid, di) {
+  const sis = Object.keys(grid).filter(k=>k.startsWith(di+'-')).map(k=>parseInt(k.split('-')[1])).sort((a,b)=>a-b);
+  if (!sis.length) return [];
+  const ranges = []; let start=sis[0], prev=sis[0];
+  for (let i=1;i<=sis.length;i++) {
+    if (i===sis.length||sis[i]!==prev+1) {
+      ranges.push(`${SLOTS[start]}–${SLOTS[prev+1]||'22:00'}`);
+      start=sis[i]; prev=sis[i];
+    } else prev=sis[i];
+  }
+  return ranges;
+}
+
+window.loadAllCoaches = async () => {
+  document.getElementById('coachOverview').innerHTML = '<div class="loading">載入中...</div>';
+  const results = await Promise.all(coaches.map(async c => ({ name:c, grid: await fbLoad(c) })));
+  document.getElementById('coachOverview').innerHTML = results.map(({name,grid}) => {
+    const total = Object.keys(grid).length;
+    const tags = [0,1,2,3,4,5,6].flatMap(di =>
+      slotsToRanges(grid,di).map(r=>`<span class="slot-tag">${DAYS_FULL[di]} ${r}</span>`)
+    ).join('');
+    return `<div class="coach-card">
+      <div class="coach-card-name"><div class="dot ${total?'':'empty'}"></div>${name}<span class="tag-count">${total?(total*.5).toFixed(1).replace('.0','')+'hr':'未填'}</span></div>
+      ${total?`<div class="slot-tags">${tags}</div>`:'<div class="no-slots">尚未填寫時間</div>'}
+    </div>`;
+  }).join('');
+};
+
+window.generateCopy = async () => {
+  const results = await Promise.all(coaches.map(async c => ({ name:c, grid: await fbLoad(c) })));
+  const lines = ['🎾 本週教練可預約時間\n'];
+  results.forEach(({name,grid}) => {
+    if (!Object.keys(grid).length) return;
+    let line = `👤 ${name}\n`;
+    [0,1,2,3,4,5,6].forEach(di => {
+      const ranges = slotsToRanges(grid,di);
+      if (ranges.length) line += `  ${DAYS_FULL[di]}：${ranges.join('、')}\n`;
+    });
+    lines.push(line);
+  });
+  lines.push('有興趣請回覆：教練姓名 ＋ 時段 ✅');
+  document.getElementById('copyText').textContent = lines.join('\n');
+  document.getElementById('copySection').style.display = 'block';
+};
+
+window.copyToClipboard = () => {
+  navigator.clipboard.writeText(document.getElementById('copyText').textContent).then(()=>showToast('已複製 ✓'));
+};
+
+// ── TABS ──
+window.switchTab = (tab) => {
+  ['coach','admin','settings'].forEach((t,i) => {
+    document.querySelectorAll('.nav-tab')[i].classList.toggle('active',t===tab);
+    document.getElementById('page-'+t).classList.toggle('active',t===tab);
+  });
+  if (tab==='settings') buildSettingsGrid();
+};
+
+// INIT
+buildCoachGrid();
+buildSettingsGrid();
+</script>
+
+
+</body></html>
